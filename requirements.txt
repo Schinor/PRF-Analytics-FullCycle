@@ -1,12 +1,11 @@
+# Dependências da API (FastAPI + banco)
+-r api/requirements.txt
+
+# ETL (extract / transform / load)
 playwright
+gdown
+chardet
+openpyxl
+
+# Análise / visualização
 seaborn
-fast
-api
-uvicorn
-sqlalchemy
-psycopg2-binary
-pydantic
-requests
-pandas
-python-dotenv
-alembic

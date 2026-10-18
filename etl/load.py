@@ -1,13 +1,9 @@
-from dotenv import load_dotenv
+import hashlib
 import pandas as pd
 from sqlalchemy import text
 import os
 from api.database import engine
-
-load_dotenv()
-
-BASE_PATH = os.getenv("BASE_PATH")
-PROCESSED_PATH = os.path.join(BASE_PATH, os.getenv("PROCESSED_DATA_PATH"))
+from etl.config import PROCESSED_DATA_PATH as PROCESSED_PATH
 
 # Tabelas de apoio (lookup): nome da tabela -> (coluna UNIQUE no banco, coluna correspondente no CSV)
 LOOKUP_TABLES = {
@@ -20,21 +16,27 @@ LOOKUP_TABLES = {
 
 # Colunas finais da tabela fato, na ordem/nomes exatos do banco (sem "id": é gerado pelo Postgres)
 FACT_COLUMNS = [
-    "data_inversa", "dia_semana", "horario", "uf_id", "br_id", "km",
+    "id_prf", "sistema_origem", "data_inversa", "dia_semana", "horario", "uf_id", "br_id", "km",
     "municipio", "latitude", "longitude", "causa_acidente", "tipo_acidente",
     "classificacao_acidente", "fase_dia", "sentido_via", "condicao_metereologica",
-    "tipo_pista", "tracado_via", "uso_solo", "pessoas", "mortos", "feridos_leves",
+    "tipo_pista", "tracado_via", "uso_solo", "is_urbano", "pessoas", "mortos", "feridos_leves",
     "feridos_graves", "ilesos", "ignorados", "feridos", "veiculos",
     "regional_id", "delegacia_id", "uop_id", "is_fimdesemana",
+    "causa_acidente_grupo", "tipo_acidente_grupo", "tracado_via_grupo",
 ]
 
+EXTENSOES_VALIDAS = (".csv", ".xlsx", ".xls")
+
 # Colunas NOT NULL na tabela fato: se vierem vazias, a linha precisa ser descartada
-COLUNAS_OBRIGATORIAS = ["uf_id", "br_id", "is_fimdesemana"]
+COLUNAS_OBRIGATORIAS = ["id_prf", "sistema_origem", "uf_id", "br_id", "is_fimdesemana"]
 
 
 def listar_arquivos():
-    """Retorna os caminhos completos de todos os arquivos na pasta de dados processados."""
-    nomes = os.listdir(PROCESSED_PATH)
+    """
+    Retorna, em ordem alfabética (= cronológica, pelo ano no nome), os caminhos dos
+    CSV/Excel da pasta de dados processados. Ignora qualquer outro tipo de arquivo.
+    """
+    nomes = sorted(n for n in os.listdir(PROCESSED_PATH) if n.lower().endswith(EXTENSOES_VALIDAS))
     return [os.path.join(PROCESSED_PATH, nome) for nome in nomes]
 
 
@@ -42,7 +44,10 @@ def ler_arquivo(caminho):
     """Lê um CSV ou Excel processado. Detecta o tipo pela extensão."""
     if caminho.lower().endswith((".xlsx", ".xls")):
         return pd.read_excel(caminho)
-    return pd.read_csv(caminho, sep=";", encoding="utf-8-sig")
+    # Colunas das tabelas de apoio lidas como texto: evita "381" virar 381.0 quando há nulos
+    tipos = {coluna_df: str for _, coluna_df in LOOKUP_TABLES.values()}
+    tipos["id_prf"] = "Int64"
+    return pd.read_csv(caminho, sep=";", encoding="utf-8-sig", dtype=tipos)
 
 
 def normalizar_texto(serie):
@@ -62,20 +67,35 @@ def normalizar_texto(serie):
     return serie.map(limpar)
 
 
-def already_loaded(nome_arquivo, conexao):
-    """Verifica na tabela de controle se este arquivo já foi carregado antes."""
-    resultado = conexao.execute(
-        text('SELECT 1 FROM "Arquivo_Carregado" WHERE nome_arquivo = :nome'),
+def calcular_hash(caminho):
+    """SHA-256 do conteúdo do arquivo (lido em blocos para não carregar tudo na memória)."""
+    sha = hashlib.sha256()
+    with open(caminho, "rb") as f:
+        for bloco in iter(lambda: f.read(1024 * 1024), b""):
+            sha.update(bloco)
+    return sha.hexdigest()
+
+
+def buscar_carga(nome_arquivo, conexao):
+    """Devolve (id, hash_arquivo) da carga anterior deste arquivo, ou None se nunca foi carregado."""
+    return conexao.execute(
+        text('SELECT id, hash_arquivo FROM "Arquivo_Carregado" WHERE nome_arquivo = :nome'),
         {"nome": nome_arquivo},
     ).fetchone()
-    return resultado is not None
 
 
-def marcar_carregado(nome_arquivo, conexao):
-    conexao.execute(
-        text('INSERT INTO "Arquivo_Carregado" (nome_arquivo) VALUES (:nome)'),
-        {"nome": nome_arquivo},
-    )
+def remover_carga(arquivo_id, conexao):
+    """Apaga a carga anterior; as linhas de Acidentes_Registrados saem junto (ON DELETE CASCADE)."""
+    conexao.execute(text('DELETE FROM "Arquivo_Carregado" WHERE id = :id'), {"id": arquivo_id})
+
+
+def registrar_carga(nome_arquivo, hash_arquivo, conexao):
+    """Registra o arquivo como carregado e devolve o id, usado para ligar as linhas de fato."""
+    return conexao.execute(
+        text('INSERT INTO "Arquivo_Carregado" (nome_arquivo, hash_arquivo) '
+             'VALUES (:nome, :hash) RETURNING id'),
+        {"nome": nome_arquivo, "hash": hash_arquivo},
+    ).scalar_one()
 
 
 def upsert_lookup(df, tabela, coluna_unica, coluna_df, conexao):
@@ -120,26 +140,45 @@ def montar_tabela_fato(df, mapas):
 
     if "fim_de_semana" in df.columns:
         df = df.rename(columns={"fim_de_semana": "is_fimdesemana"})
-    # fim_de_semana chega como 0/1 (int); a coluna no banco é BOOLEAN e o
-    # Postgres não converte integer -> boolean implicitamente.
-    df["is_fimdesemana"] = df["is_fimdesemana"].astype(bool)
+    # fim_de_semana chega como 0/1; a coluna no banco é BOOLEAN e o Postgres não
+    # converte integer -> boolean implicitamente. Nulo continua nulo (astype(bool)
+    # transformaria NaN em True); a linha é descartada logo abaixo.
+    df["is_fimdesemana"] = pd.to_numeric(df["is_fimdesemana"], errors="coerce").map({0: False, 1: True})
 
     faltando = df[COLUNAS_OBRIGATORIAS].isna().any(axis=1)
     if faltando.any():
         print(f"  Aviso: {faltando.sum()} linha(s) descartada(s) por uf/br/fim_de_semana ausentes")
-        df = df[~faltando]
+        df = df[~faltando].copy()
+    df["is_fimdesemana"] = df["is_fimdesemana"].astype(bool)
 
-    colunas_presentes = [c for c in FACT_COLUMNS if c in df.columns]
-    return df[colunas_presentes]
+    # is_urbano chega como "True"/"False"/vazio; nulo continua nulo (coluna opcional)
+    if "is_urbano" in df.columns:
+        df["is_urbano"] = df["is_urbano"].map(
+            {True: True, False: False, "True": True, "False": False}
+        ).astype("boolean")
+
+    # Coluna ausente é erro, não algo a ignorar: um CSV com schema diferente
+    # entraria no banco com colunas vazias sem ninguém perceber.
+    ausentes = [c for c in FACT_COLUMNS if c not in df.columns]
+    if ausentes:
+        raise ValueError(f"Colunas ausentes no arquivo processado: {ausentes}")
+    return df[FACT_COLUMNS]
 
 
 def processar_arquivo(caminho, engine):
     nome_arquivo = os.path.basename(caminho)
 
+    hash_arquivo = calcular_hash(caminho)
+
     with engine.begin() as conexao:
-        if already_loaded(nome_arquivo, conexao):
-            print(f"  {nome_arquivo} já foi carregado antes, pulando.")
-            return
+        anterior = buscar_carga(nome_arquivo, conexao)
+        if anterior is not None:
+            arquivo_id_anterior, hash_anterior = anterior
+            if hash_anterior is None or hash_anterior == hash_arquivo:
+                print(f"  {nome_arquivo} já foi carregado antes (sem mudanças), pulando.")
+                return
+            print(f"  {nome_arquivo} mudou desde a última carga: substituindo os registros antigos.")
+            remover_carga(arquivo_id_anterior, conexao)
 
         df = ler_arquivo(caminho)
 
@@ -149,10 +188,11 @@ def processar_arquivo(caminho, engine):
         }
 
         df_fato = montar_tabela_fato(df, mapas)
+        arquivo_id = registrar_carga(nome_arquivo, hash_arquivo, conexao)
         if not df_fato.empty:
+            df_fato = df_fato.assign(arquivo_id=arquivo_id)
             df_fato.to_sql("Acidentes_Registrados", con=conexao, if_exists="append", index=False)
 
-        marcar_carregado(nome_arquivo, conexao)
         # tudo dentro do "with engine.begin()": se algo falhar aqui, TUDO é
         # desfeito (nem lookups, nem fato, nem o marcador de "carregado" ficam salvos)
         print(f"  {len(df_fato)} registros inseridos de {nome_arquivo}")

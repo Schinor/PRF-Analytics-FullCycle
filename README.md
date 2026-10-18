@@ -17,3 +17,33 @@ Estrutura do projeto:
     ├── requirements.txt     # Dependências
     ├── docker-compose.yml   # Sobe o banco e a API com um comando
     └── README.md            # Documentação
+
+## Como executar
+
+Todos os comandos partem da **raiz do projeto**, com o `.venv` ativo.
+
+```bash
+cp .env.example .env                 # e preencha DATABASE_URL (BASE_PATH é opcional)
+pip install -r requirements.txt
+playwright install chromium          # só para o extract
+docker compose up -d                 # Postgres (:5432) e PgAdmin (:5050)
+(cd api && alembic upgrade head)     # cria as tabelas
+
+python -m etl.extract                # baixa os CSVs brutos em data/raw (o ano corrente é sempre atualizado)
+python -m etl.transform              # limpa/padroniza e grava em data/processed
+python -m etl.load                   # carrega no Postgres (recarrega arquivos que mudaram)
+
+(cd api && uvicorn main:app --reload)   # API em http://localhost:8000
+(cd dashboard && npm install && npm start)
+```
+
+Os módulos do ETL usam `python -m etl.<nome>` (e não `python etl/<nome>.py`) para que
+`etl` e `api` sejam encontrados como pacotes.
+
+### Padronização dos dados (`etl/padronizacao.py`)
+
+Os arquivos da PRF mudaram de taxonomia em 2017. As colunas originais (`causa_acidente`,
+`tipo_acidente`, `tracado_via`) mantêm o detalhe, com a grafia unificada; as colunas
+`causa_acidente_grupo`, `tipo_acidente_grupo` e `tracado_via_grupo` são comparáveis entre
+todos os anos. `uso_solo` não é padronizado (`Rural/Urbano` até 2016, `Não/Sim` depois), pois
+a equivalência ainda não foi confirmada.

@@ -1,7 +1,10 @@
 from typing import Optional
 from datetime import date, time, datetime
 from sqlalchemy.orm import Mapped, mapped_column, DeclarativeBase
-from sqlalchemy import String, Text, Integer, Numeric, Date, Time, DateTime, Boolean, ForeignKey, func
+from sqlalchemy import (
+    String, Text, Integer, BigInteger, Numeric, Date, Time, DateTime, Boolean, ForeignKey,
+    UniqueConstraint, func,
+)
 
 
 class Base(DeclarativeBase):
@@ -53,12 +56,22 @@ class Arquivo_Carregado(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     nome_arquivo: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
     carregado_em: Mapped[datetime] = mapped_column(DateTime, nullable=False, server_default=func.now())
+    # SHA-256 do conteúdo: permite detectar que o arquivo do mesmo nome mudou (ex.: ano corrente)
+    hash_arquivo: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
 
 
 class Acidentes_Registrados(Base):
     __tablename__ = "Acidentes_Registrados"
+    # BR-Brasil (<= 2016) e BAT (>= 2017) reutilizam a mesma faixa de ids:
+    # o id da PRF só é único dentro do sistema de origem.
+    __table_args__ = (
+        UniqueConstraint("sistema_origem", "id_prf", name="uq_acidentes_sistema_id_prf"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # Id do acidente na PRF: chave de junção com os conjuntos por pessoa
+    id_prf: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    sistema_origem: Mapped[str] = mapped_column(String(10), nullable=False)  # "BR-Brasil" | "BAT"
     data_inversa: Mapped[Optional[date]] = mapped_column(Date)
     dia_semana: Mapped[Optional[str]] = mapped_column(String(15))
     horario: Mapped[Optional[time]] = mapped_column(Time)
@@ -83,6 +96,8 @@ class Acidentes_Registrados(Base):
     tipo_pista: Mapped[Optional[str]] = mapped_column(String(120))
     tracado_via: Mapped[Optional[str]] = mapped_column(String(120))
     uso_solo: Mapped[Optional[str]] = mapped_column(String(30))
+    # uso_solo harmonizado: "Urbano"/"Sim" -> True, "Rural"/"Não" -> False
+    is_urbano: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
     pessoas: Mapped[Optional[int]] = mapped_column(Integer)
     mortos: Mapped[Optional[int]] = mapped_column(Integer)
     feridos_leves: Mapped[Optional[int]] = mapped_column(Integer)
@@ -93,14 +108,25 @@ class Acidentes_Registrados(Base):
     veiculos: Mapped[Optional[int]] = mapped_column(Integer)
     origem_coordenada: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
 
+    # Arquivo de origem: apagar o registro em Arquivo_Carregado remove a carga inteira
+    arquivo_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("Arquivo_Carregado.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+
+    # Categorias comparáveis entre os esquemas <= 2016 e >= 2017 (ver etl/padronizacao.py).
+    # As colunas originais (causa_acidente, tipo_acidente, tracado_via) mantêm o detalhe.
+    causa_acidente_grupo: Mapped[Optional[str]] = mapped_column(String(60), nullable=True)
+    tipo_acidente_grupo: Mapped[Optional[str]] = mapped_column(String(60), nullable=True)
+    tracado_via_grupo: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+
     regional_id: Mapped[Optional[int]] = mapped_column(
-        Integer, ForeignKey("Regional.id", onupdate="SET NULL", ondelete="SET NULL")
+        Integer, ForeignKey("Regional.id", onupdate="CASCADE", ondelete="SET NULL")
     )
     delegacia_id: Mapped[Optional[int]] = mapped_column(
-        Integer, ForeignKey("Delegacia.id", onupdate="SET NULL", ondelete="SET NULL")
+        Integer, ForeignKey("Delegacia.id", onupdate="CASCADE", ondelete="SET NULL")
     )
     uop_id: Mapped[Optional[int]] = mapped_column(
-        Integer, ForeignKey("UOP.id", onupdate="SET NULL", ondelete="SET NULL")
+        Integer, ForeignKey("UOP.id", onupdate="CASCADE", ondelete="SET NULL")
     )
 
     is_fimdesemana: Mapped[bool] = mapped_column(Boolean, nullable=False)

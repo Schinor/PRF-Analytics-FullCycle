@@ -1,131 +1,144 @@
 import asyncio
+import datetime
+import glob
 import os
+import re
+import sys
 import zipfile
-import re  # Importamos Regex para extrair o ano com precisão
+import gdown
 from playwright.async_api import async_playwright
-from dotenv import load_dotenv
 
-load_dotenv()
+from etl.config import RAW_DATA_PATH
 
-# Importando os paths
-RAW_DATA_PATH = os.getenv("RAW_DATA_PATH")
+DRIVE_ID_RE = re.compile(r"/file/d/([a-zA-Z0-9_-]+)")
 
-# --- FUNÇÃO AUXILIAR: Extração ---
+
+def ja_extraido(ano_str, pasta_destino):
+    """
+    O ZIP é apagado após a extração, então o que indica "já baixado" é o CSV
+    do ano na pasta raw. O ano corrente é sempre baixado de novo: o arquivo da
+    PRF é parcial e vai sendo atualizado ao longo do ano.
+    """
+    if ano_str == str(datetime.date.today().year):
+        return False
+    return bool(glob.glob(os.path.join(pasta_destino, f"*{ano_str}*.csv")))
+
+
 def extrair_arquivo_zip(caminho_zip, pasta_destino):
+    """Extrai o ZIP e o apaga. Retorna True em caso de sucesso."""
     try:
-        if zipfile.is_zipfile(caminho_zip):
-            print(f"   [!] Extraindo conteúdo do ZIP...")
-            with zipfile.ZipFile(caminho_zip, 'r') as zip_ref:
-                zip_ref.extractall(pasta_destino)
-            print(f"   [ok] Arquivos extraídos em: {pasta_destino}")
-            os.remove(caminho_zip)
-        else:
+        if not zipfile.is_zipfile(caminho_zip):
             print("   [erro] O arquivo baixado não é um ZIP válido.")
+            return False
+        print("   [!] Extraindo conteúdo do ZIP...")
+        with zipfile.ZipFile(caminho_zip, "r") as zip_ref:
+            zip_ref.extractall(pasta_destino)
+        print(f"   [ok] Arquivos extraídos em: {pasta_destino}")
+        os.remove(caminho_zip)
+        return True
     except Exception as e:
         print(f"   [erro] Falha ao extrair: {e}")
+        return False
 
-async def main():
+
+def extrair_drive_id(href):
+    if not href:
+        return None
+    m = DRIVE_ID_RE.search(href)
+    return m.group(1) if m else None
+
+
+def baixar_do_drive(file_id, destino):
+    try:
+        gdown.download(id=file_id, output=destino, quiet=False)
+        return os.path.exists(destino) and os.path.getsize(destino) > 0
+    except Exception as e:
+        print(f"   [erro] gdown falhou para {file_id}: {e}")
+        return False
+
+
+async def coletar_links(pasta_destino):
+    """Só faz scraping — sem baixar nada aqui. Retorna lista de (ano, file_id)."""
+    resultados = []
     async with async_playwright() as p:
-        # --- 1. CONFIGURAÇÃO DE PASTAS ---
-        diretorio_script = os.path.dirname(os.path.abspath(__file__))
-        diretorio_raiz = os.path.dirname(diretorio_script)
-        pasta_destino = os.path.join(diretorio_raiz, RAW_DATA_PATH)
-        
-        os.makedirs(pasta_destino, exist_ok=True)
-        print(f"Diretório de verificação/saída: {pasta_destino}")
-
-        # --- 2. INICIALIZAÇÃO DO NAVEGADOR ---
-        browser = await p.chromium.launch(headless=True)
-        context = await browser.new_context(accept_downloads=True)
+        browser = await p.chromium.launch(headless=True)  # <-- headless obrigatório no WSL2
+        context = await browser.new_context()
         page = await context.new_page()
 
         print("Acessando a página da PRF...")
-        await page.goto("https://www.gov.br/prf/pt-br/acesso-a-informacao/dados-abertos/dados-abertos-da-prf", timeout=60000)
+        await page.goto(
+            "https://www.gov.br/prf/pt-br/acesso-a-informacao/dados-abertos/dados-abertos-da-prf",
+            timeout=60000,
+        )
 
-        # Limpeza Visual
-        await page.evaluate("""
-            const header = document.querySelector('header');
-            if (header) header.style.display = 'none';
-            const barra = document.querySelector('barra-govbr');
-            if (barra) barra.style.display = 'none';
-        """)
+        tabelas = page.locator("table")
+        total_tabelas = await tabelas.count()
 
-        try:
-            btn_acidentes = page.get_by_text("Acidentes de Trânsito", exact=False)
-            if await btn_acidentes.is_visible():
-                await btn_acidentes.click()
-        except:
-            pass 
+        for t in range(total_tabelas):
+            tabela = tabelas.nth(t)
+            texto_tabela = await tabela.inner_text()
+            if "Agrupados por ocorrência" not in texto_tabela:
+                continue
 
-        print("Mapeando arquivos...")
-        linhas = page.locator("tbody tr")
-        total_linhas = await linhas.count()
-        
-        # --- 3. LOOP COM VERIFICAÇÃO DE DUPLICIDADE ---
-        for i in range(total_linhas):
-            linha_atual = linhas.nth(i)
-            texto_linha = await linha_atual.inner_text()
+            linhas = tabela.locator("tbody tr")
+            total_linhas = await linhas.count()
 
-            if "Agrupados por ocorrência" in texto_linha:
-                
-                # --- PASSO A: Identificar o nome ANTES de baixar ---
-                # Usamos Regex para achar 4 dígitos seguidos (o ano)
-                match_ano = re.search(r'\d{4}', texto_linha)
-                if match_ano:
-                    ano_str = match_ano.group(0)
-                else:
-                    ano_str = "desconhecido"
-                
-                # Definimos o nome padrão que queremos
+            for i in range(total_linhas):
+                linha_atual = linhas.nth(i)
+                texto_linha = await linha_atual.inner_text()
+
+                if "Agrupados por ocorrência" not in texto_linha:
+                    continue
+
+                match_ano = re.search(r"\d{4}", texto_linha)
+                ano_str = match_ano.group(0) if match_ano else "desconhecido"
                 nome_padrao_zip = f"datatran_{ano_str}_ocorrencia.zip"
                 caminho_completo_zip = os.path.join(pasta_destino, nome_padrao_zip)
 
-                # --- PASSO B: A Verificação (O Guardião) ---
-                if os.path.exists(caminho_completo_zip):
-                    print(f"Ignorando {ano_str}: Arquivo já existe em '{nome_padrao_zip}'.")
-                    continue  # <--- Isso faz pular para o próximo 'i' do loop
-                
-                # Se chegou aqui, é porque o arquivo NÃO existe. Vamos baixar.
-                print(f"\n--- Baixando dados de {ano_str} ---")
-                
-                botao_prf = linha_atual.locator("a").first
+                if ja_extraido(ano_str, pasta_destino):
+                    print(f"Ignorando {ano_str}: CSV já existe em {pasta_destino}.")
+                    continue
 
-                try:
-                    async with context.expect_page() as nova_pagina_info:
-                        await botao_prf.click(force=True)
-                    
-                    pagina_drive = await nova_pagina_info.value
-                    await pagina_drive.wait_for_load_state()
-                    
-                    btn_download_drive = pagina_drive.locator('[aria-label="Baixar"]')
-                    await btn_download_drive.wait_for(state="visible", timeout=15000)
+                link_locator = linha_atual.locator("a:has-text('Baixar')").first
+                href = await link_locator.get_attribute("href")
+                file_id = extrair_drive_id(href)
 
-                    async with pagina_drive.expect_download(timeout=60000) as download_info:
-                        await btn_download_drive.click()
+                if not file_id:
+                    print(f"   [erro] Não consegui extrair o ID do Drive em {ano_str}. href={href}")
+                    continue
 
-                    download = await download_info.value
-                    
-                    # --- PASSO C: Salvar com o nome padronizado ---
-                    # Não usamos mais o suggested_filename, forçamos o nosso nome padrão
-                    await download.save_as(caminho_completo_zip)
-                    print(f"Download salvo: {nome_padrao_zip}")
+                resultados.append((ano_str, file_id, caminho_completo_zip))
 
-                    # Extração
-                    extrair_arquivo_zip(caminho_completo_zip, pasta_destino)
-
-                    await pagina_drive.close()
-                    await asyncio.sleep(2)
-
-                except Exception as e:
-                    print(f"Erro na linha {i}: {e}")
-                    try:
-                        if 'pagina_drive' in locals():
-                            await pagina_drive.close()
-                    except:
-                        pass
-
-        print("\nProcesso Finalizado!")
         await browser.close()
+    return resultados
+
+
+async def main() -> int:
+    """Retorna a quantidade de anos que falharam (0 = tudo certo)."""
+    pasta_destino = RAW_DATA_PATH
+    os.makedirs(pasta_destino, exist_ok=True)
+    print(f"Diretório de saída: {pasta_destino}")
+
+    links = await coletar_links(pasta_destino)
+    print(f"\n{len(links)} arquivo(s) pendente(s) para download.\n")
+
+    falhas = []
+    for ano_str, file_id, caminho_completo_zip in links:
+        print(f"--- Baixando dados de {ano_str} (id={file_id}) ---")
+        if not baixar_do_drive(file_id, caminho_completo_zip):
+            print(f"   [erro] Falha ao baixar {ano_str}")
+            falhas.append(ano_str)
+            continue
+        print(f"Download salvo: {os.path.basename(caminho_completo_zip)}")
+        if not extrair_arquivo_zip(caminho_completo_zip, pasta_destino):
+            falhas.append(ano_str)
+
+    if falhas:
+        print(f"\nProcesso finalizado COM FALHAS em: {', '.join(falhas)}")
+    else:
+        print("\nProcesso Finalizado!")
+    return len(falhas)
+
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(1 if asyncio.run(main()) else 0)
