@@ -3,7 +3,7 @@ from datetime import date, time, datetime
 from sqlalchemy.orm import Mapped, mapped_column, DeclarativeBase
 from sqlalchemy import (
     String, Text, Integer, BigInteger, Numeric, Date, Time, DateTime, Boolean, ForeignKey,
-    UniqueConstraint, func,
+    UniqueConstraint, func, Computed
 )
 
 
@@ -59,6 +59,8 @@ class Arquivo_Carregado(Base):
     # SHA-256 do conteúdo: permite detectar que o arquivo do mesmo nome mudou (ex.: ano corrente)
     hash_arquivo: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
 
+# metodo_coordenada	interp_uf_br_km, mediana_uf_br_municipio ou NULL
+# metodo_dados_prf	trecho_uf_br_km ou NULL
 
 class Acidentes_Registrados(Base):
     __tablename__ = "Acidentes_Registrados"
@@ -106,8 +108,15 @@ class Acidentes_Registrados(Base):
     ignorados: Mapped[Optional[int]] = mapped_column(Integer)
     feridos: Mapped[Optional[int]] = mapped_column(Integer)
     veiculos: Mapped[Optional[int]] = mapped_column(Integer)
-    origem_coordenada: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    metodo_coordenada: Mapped[Optional[str]] = mapped_column(String(30))
+    metodo_dados_prf: Mapped[Optional[str]] = mapped_column(String(30))
 
+    is_coordenada_imputada: Mapped[bool] = mapped_column(
+        Boolean, Computed("metodo_coordenada IS NOT NULL", persisted=True)
+    )
+    is_dados_prf_imputados: Mapped[bool] = mapped_column(
+        Boolean, Computed("metodo_dados_prf IS NOT NULL", persisted=True)
+    )
     # Arquivo de origem: apagar o registro em Arquivo_Carregado remove a carga inteira
     arquivo_id: Mapped[Optional[int]] = mapped_column(
         Integer, ForeignKey("Arquivo_Carregado.id", ondelete="CASCADE"), nullable=True, index=True
