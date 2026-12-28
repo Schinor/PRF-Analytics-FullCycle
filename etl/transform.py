@@ -293,8 +293,6 @@ def pre_process(arquivos: list[str]):
                         data[col] = data[col].replace(nulos_textuais, np.nan)
                         data[col] = data[col].astype("string")
 
-                # TODO(coordenadas): descartar a linha por coordenada inválida é provisório;
-                # será substituído pela lógica padronizada de interpolação.
                 data["latitude"] = pd.to_numeric(
                     data["latitude"].str.replace(",", ".", regex=False), errors="coerce"
                 )
@@ -302,17 +300,12 @@ def pre_process(arquivos: list[str]):
                     data["longitude"].str.replace(",", ".", regex=False), errors="coerce"
                 )
 
-                antes = len(data)
-                # Remove registros com coordenadas ausentes ou fora dos limites do Brasil
-                # Bbox aproximado: lat [-34, 6], lon [-74, -28]
-                data = data.dropna(subset=["latitude", "longitude"])
-                data = data[
-                    (data["latitude"].between(-34, 6)) &
-                    (data["longitude"].between(-74, -28))
-                ]
-                removidos = antes - len(data)
-                if removidos > 0:
-                    print(f"   ⚠ {removidos} registros removidos por coordenadas inválidas")
+                # Coordenada ausente ou fora do Brasil vira nula, mas o acidente é mantido:
+                # o etl/enrich.py a estima depois. Bbox aproximado: lat [-34, 6], lon [-74, -28]
+                validas = data["latitude"].between(-34, 6) & data["longitude"].between(-74, -28)
+                data.loc[~validas, ["latitude", "longitude"]] = np.nan
+                if (~validas).any():
+                    print(f"   ⚠ {(~validas).sum()} registros sem coordenada válida (mantidos, a imputar)")
 
             else:
                 print(f"   Schema sem coordenadas: preenchendo colunas ausentes com NA")

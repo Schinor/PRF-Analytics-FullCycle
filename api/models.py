@@ -60,7 +60,7 @@ class Arquivo_Carregado(Base):
     hash_arquivo: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
 
 # Valores que serão preenchidos nas variáveis novas: 
-# metodo_coordenada	interp_uf_br_km, mediana_uf_br_municipio ou NULL
+# metodo_coordenada	interp_uf_br_km, interp_sem_municipio, mediana_uf_br_municipio ou NULL
 # metodo_dados_prf	trecho_uf_br_km ou NULL
 # Isso é para manter a padronização até na analise posterior.
 
