@@ -32,6 +32,9 @@ docker compose up -d                 # Postgres (:5432) e PgAdmin (:5050)
 python -m etl.extract                # baixa os CSVs brutos em data/raw (o ano corrente é sempre atualizado)
 python -m etl.transform              # limpa/padroniza e grava em data/processed
 python -m etl.load                   # carrega no Postgres (recarrega arquivos que mudaram)
+python -m etl.enrich validar         # mede o erro da imputação de coordenadas (não grava)
+python -m etl.enrich simular         # mostra o que seria imputado (não grava)
+python -m etl.enrich aplicar --confirmar   # imputa; repita se recarregar algum arquivo
 
 (cd api && uvicorn main:app --reload)   # API em http://localhost:8000
 (cd dashboard && npm install && npm start)
