@@ -12,9 +12,11 @@ na origem) dependem dos pontos de 2017 em diante.
 Métodos de coordenada (coluna metodo_coordenada), nesta ordem:
     interp_uf_br_km          interpolação linear entre os pontos vizinhos da mesma UF + BR,
                              com posição coerente com o município registrado
-    interp_sem_municipio     idem, mas o município não existe na referência (sem conferência)
     mediana_uf_br_municipio  mediana dos pontos conhecidos do município naquela BR
     NULL                     sem estimativa confiável: a coordenada permanece nula
+
+Se o município não existe na referência, a interpolação não pode ser conferida e é
+descartada: na validação de dez/2026, o P95 do erro nesses casos passou de 400 km.
 
 Só coordenadas originais servem de referência; valores originais nunca são alterados.
 """
@@ -77,10 +79,13 @@ COLUNAS_SQL = """id, EXTRACT(YEAR FROM data_inversa)::int AS ano, uf_id, br_id, 
 
 
 def ler_referencia(con, p):
+    # br = 0 é "rodovia não informada": juntaria pontos de estradas diferentes. Fora da
+    # referência, os alvos com br = 0 também ficam sem estimativa (continuam nulos).
     return _preparar(pd.read_sql(text(f"""
         SELECT {COLUNAS_SQL} FROM "Acidentes_Registrados"
         WHERE latitude IS NOT NULL AND longitude IS NOT NULL AND metodo_coordenada IS NULL
           AND data_inversa >= make_date(:ini, 1, 1) AND data_inversa < make_date(:fim + 1, 1, 1)
+          AND br_id NOT IN (SELECT id FROM "BR" WHERE numero = '0')
         ORDER BY id"""), con, params={"ini": p["ano_ref_inicio"], "fim": p["ano_ref_fim"]}))
 
 
@@ -211,8 +216,8 @@ def estimar_coordenadas(alvos, ref, p):
     coerente = dist <= m["p95"].to_numpy() + p["folga_municipio_km"]
 
     metodo = np.select(
-        [tem & ~sem_ref & coerente, tem & sem_ref, mediana["lat"].notna().to_numpy()],
-        ["interp_uf_br_km", "interp_sem_municipio", "mediana_uf_br_municipio"], default="")
+        [tem & ~sem_ref & coerente, mediana["lat"].notna().to_numpy()],
+        ["interp_uf_br_km", "mediana_uf_br_municipio"], default="")
     usa_interp = np.char.startswith(metodo.astype(str), "interp")
     usa_med = metodo == "mediana_uf_br_municipio"
     saida = pd.DataFrame(index=alvos.index)
@@ -220,7 +225,8 @@ def estimar_coordenadas(alvos, ref, p):
         saida[c] = np.where(usa_interp, interp[c], np.where(usa_med, mediana[c], np.nan))
     saida["metodo"] = pd.Series(metodo, index=alvos.index, dtype=object).replace("", None)
     info = {"ancoras": len(anc), "ancoras_removidas": removidas,
-            "interp_rejeitada_pelo_municipio": int((tem & ~sem_ref & ~coerente).sum())}
+            "interp_rejeitada_pelo_municipio": int((tem & ~sem_ref & ~coerente).sum()),
+            "interp_sem_conferencia_descartada": int((tem & sem_ref).sum())}
     return saida, interp, mediana, info
 
 
@@ -339,7 +345,8 @@ def calcular(con, p):
     print(f"Referência: {len(ref):,} | sem coordenada: {int(sem_coord.sum()):,} | "
           f"regional, delegacia e UOP vazias: {int(vazio.sum()):,}")
     print(f"Pontos de apoio: {info['ancoras']:,} ({info['ancoras_removidas']} removidos por incoerência); "
-          f"interpolações rejeitadas pelo município: {info['interp_rejeitada_pelo_municipio']:,}")
+          f"interpolações rejeitadas pelo município: {info['interp_rejeitada_pelo_municipio']:,}; "
+          f"descartadas por falta de conferência: {info['interp_sem_conferencia_descartada']:,}")
     print("\n" + tabela.to_string())
     print(f"\nRegional, delegacia e UOP a preencher: {int(r['metodo_dados_prf'].notna().sum()):,}")
     relatorio = {"parametros": p, "referencia": len(ref), "referencia_id_max": int(ref["id"].max()), **info,
